@@ -1,4 +1,4 @@
-# ZapretPort 0.1.3-preview
+# ZapretPort 0.1.4-preview
 
 Независимый экспериментальный форк для macOS 14+ на базе Flowseal/zapret-mac-discord-youtube и классического nfqws. **Не полная реализация Windows winws2/Lua.**
 
@@ -14,5 +14,7 @@
 ## Ограничения
 21 нативный профиль, 24 Windows BAT только в отчёте. Windows Lua API, GameFilter и YouTube WS не перенесены. Перехват IPv4 через физический интерфейс, UTUN и собственный PF anchor; совместимость произвольных VPN/фильтров/Cloudflare fallback не гарантируется. TG WS Proxy: исключены локальные и Telegram IPv4-сети, проверенные DC из его конфигурации.
 
-Полные инструкции, результаты тестов, история и лицензии: https://github.com/yokichdev/zapret-mac-discord-youtube
+Полные инструкции, результаты тестов, история и лицензии: https://github.com/yokichdev/ZapretMac2
 Исходные проекты: https://github.com/Flowseal/zapret-mac-discord-youtube и https://github.com/bol-van/zapret.
+
+Кандидат аудита: если установлена другая версия, остановите её и запустите из этого приложения. Не обновляет работающую службу автоматически. Новый живой запуск требует отдельной проверки.

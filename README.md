@@ -2,7 +2,7 @@
 
 **Независимый форк Zapret для macOS с обновлённым управляющим слоем, проверяемой установкой и совместимостью с TG WS Proxy.**
 
-`0.1.3-preview` · macOS 14+ · Apple Silicon (arm64) / Intel (x86_64)
+`0.1.4-preview` — кандидат аудита; предыдущий проверенный живьём релиз 0.1.3 · macOS 14+ · Apple Silicon (arm64) / Intel (x86_64)
 
 Основан на [Flowseal/zapret-mac-discord-youtube](https://github.com/Flowseal/zapret-mac-discord-youtube) и [bol-van/zapret](https://github.com/bol-van/zapret). Это экспериментальный форк, а не официальный релиз Flowseal, не VPN и **не полная macOS-реализация Windows-ядра winws2/zapret2**.
 
@@ -19,11 +19,11 @@
 
 ## Скачать и собрать
 
-Готовые сборки создаёт [GitHub Actions](https://github.com/yokichdev/zapret-mac-discord-youtube/actions) после успешной проверки. Локальная сборка:
+Готовые сборки создаёт [GitHub Actions](https://github.com/yokichdev/ZapretMac2/actions) после успешной проверки. Локальная сборка:
 
 ```bash
-git clone https://github.com/yokichdev/zapret-mac-discord-youtube.git
-cd zapret-mac-discord-youtube
+git clone https://github.com/yokichdev/ZapretMac2.git
+cd ZapretMac2
 make build
 ```
 
@@ -63,6 +63,12 @@ TG WS Proxy не требуется закрывать. ZapretPort исключ�
 
 Правила применяют исключение в собственном PF anchor, не добавляя разрешений поверх других правил. После изменения DC перезапустите ZapretPort. Нестандартные адреса промежуточного прокси или динамический Cloudflare fallback в общий список не входят; фильтрация по процессу и совместимость со всеми VPN не заявляются.
 
+## Аудит 0.1.4-preview
+
+В этой ветке исправлены найденные ошибки проверки статуса и версии установленной службы, обработки локальных файлов и их резервных копий, проверки содержимого пакета, ограниченного вывода привилегированных операций, установочного отката, синхронизации запуска/остановки и тестов стратегий. C-обработка проверяет границы синтетических пакетов, входные конфигурации и обрезанные датаграммы. Не запускайте новую службу поверх работающей 0.1.3: остановите старую, затем запустите новую. Тесты стратегий используют временный закрытый профиль и не переписывают сохранённые пользовательские настройки.
+
+Это кандидат на проверку, не гарантия отсутствия ошибок. Живая системная проверка изменённого 0.1.4 требуется отдельно; доказанный живой тест ниже относится к 0.1.3.
+
 ## Что изменено относительно оригинала
 
 - Управляющий модуль Swift: перечисление нативных шаблонов, проверка ресурсов по размеру и SHA-256, безопасный импорт списков, отчёт о Windows-профилях.
@@ -77,11 +83,13 @@ TG WS Proxy не требуется закрывать. ZapretPort исключ�
 
 ```bash
 APP="build/macos/ZapretPort.app"
+/bin/sh tests/controller.sh
 python3 tests/offline.py "$APP"
 python3 tests/native_configs.py "$APP"
 python3 tests/proxy.py "$APP"
 python3 tests/integrity.py "$APP"
 python3 tests/mock_lifecycle.py "$APP"
+python3 tests/mock_install.py "$APP"
 clang -Wall -Wextra -Werror -fsanitize=address,undefined nfq/port_ingress.c tests/ingress.c -o build/ingress-test
 ./build/ingress-test
 clang -O1 -Wall -Wextra -Werror -fsanitize=address,undefined nfq/port_ingress.c tests/fuzz_ingress.c -o build/ingress-fuzz

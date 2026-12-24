@@ -15,6 +15,7 @@
 #endif
 
 #include "darkmagic.h"
+#include "proto_bounds.h"
 #include "helpers.h"
 #include "params.h"
 #include "nfqws.h"
@@ -70,7 +71,7 @@ uint8_t *tcp_find_option(struct tcphdr *tcp, uint8_t kind)
 				t++;
 				break;
 			default: // kind,len,data
-				if ((t+1)>=end || t[1]<2 || (t+t[1])>end)
+				if (end-t<2 || t[1]<2 || (size_t)t[1]>(size_t)(end-t))
 					return NULL;
 				if (*t==kind)
 					return t;
@@ -104,7 +105,9 @@ bool tcp_has_fastopen(const struct tcphdr *tcp)
 uint16_t tcp_find_mss(struct tcphdr *tcp)
 {
 	uint8_t *t = tcp_find_option(tcp,2);
-	return (t && t[1]==4) ? *(uint16_t*)(t+2) : 0;
+	uint16_t mss=0;
+	if (t && t[1]==4) memcpy(&mss,t+2,sizeof(mss));
+	return mss;
 }
 bool tcp_has_sack(struct tcphdr *tcp)
 {
@@ -883,8 +886,7 @@ void print_udphdr(const struct udphdr *udphdr)
 
 bool proto_check_ipv4(const uint8_t *data, size_t len)
 {
-	return 	len >= 20 && (data[0] & 0xF0) == 0x40 &&
-		len >= ((data[0] & 0x0F) << 2);
+	return zbound_ipv4(data,len);
 }
 // move to transport protocol
 void proto_skip_ipv4(uint8_t **data, size_t *len)
@@ -897,7 +899,7 @@ void proto_skip_ipv4(uint8_t **data, size_t *len)
 }
 bool proto_check_tcp(const uint8_t *data, size_t len)
 {
-	return len >= 20 && len >= ((data[12] & 0xF0) >> 2);
+	return zbound_tcp(data,len);
 }
 void proto_skip_tcp(uint8_t **data, size_t *len)
 {
@@ -908,7 +910,7 @@ void proto_skip_tcp(uint8_t **data, size_t *len)
 }
 bool proto_check_udp(const uint8_t *data, size_t len)
 {
-	return len >= 8 && len>=(data[4]<<8 | data[5]);
+	return zbound_udp(data,len);
 }
 void proto_skip_udp(uint8_t **data, size_t *len)
 {
@@ -918,8 +920,7 @@ void proto_skip_udp(uint8_t **data, size_t *len)
 
 bool proto_check_ipv6(const uint8_t *data, size_t len)
 {
-	return 	len >= 40 && (data[0] & 0xF0) == 0x60 &&
-		(len - 40) >= htons(*(uint16_t*)(data + 4)); // payload length
+	return zbound_ipv6(data,len);
 }
 // move to transport protocol
 // proto_type = 0 => error
@@ -930,8 +931,8 @@ void proto_skip_ipv6(uint8_t **data, size_t *len, uint8_t *proto_type, uint8_t *
 
 	if (proto_type) *proto_type = 0; // put error in advance
 
+	if (*len<40) return;
 	HeaderType = (*data)[6]; // NextHeader field
-	if (proto_type) *proto_type = HeaderType;
 	if (last_header_type) *last_header_type = (*data)+6;
 	*data += 40; *len -= 40; // skip ipv6 base header
 	while (*len > 0) // need at least one byte for NextHeader field
@@ -963,6 +964,13 @@ void proto_skip_ipv6(uint8_t **data, size_t *len, uint8_t *proto_type, uint8_t *
 			return;
 		}
 		if (*len < hdrlen) return; // error
+		/* Non-initial/incomplete IP fragments cannot supply complete transport
+		 * headers. Keep them out of the transport dissector. */
+		if (HeaderType==44 && (zbound_be16((*data)+2)&0xfff9u))
+		{
+			if (proto_type) *proto_type=44;
+			return;
+		}
 		HeaderType = **data;
 		if (last_header_type) *last_header_type = *data;
 		// advance to the next header location
@@ -983,11 +991,14 @@ void proto_dissect_l3l4(uint8_t *data, size_t len,struct dissect *dis)
 	{
 		dis->ip = (struct ip *) data;
 		dis->proto = dis->ip->ip_p;
+		len=zbound_be16(data+2);
+		if (zbound_be16(data+6)&(IP_OFFMASK|IP_MF)) return;
 		proto_skip_ipv4(&data, &len);
 	}
 	else if (proto_check_ipv6(data, len))
 	{
 		dis->ip6 = (struct ip6_hdr *) data;
+		len=40+zbound_be16(data+4);
 		proto_skip_ipv6(&data, &len, &dis->proto, NULL);
 	}
 	else
@@ -1009,6 +1020,7 @@ void proto_dissect_l3l4(uint8_t *data, size_t len,struct dissect *dis)
 	else if (dis->proto==IPPROTO_UDP && proto_check_udp(data, len))
 	{
 		dis->udp = (struct udphdr *) data;
+		len=zbound_be16(data+4);
 		dis->transport_len = len;
 
 		proto_skip_udp(&data, &len);

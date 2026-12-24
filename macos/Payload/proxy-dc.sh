@@ -6,7 +6,13 @@ FILE=${1:?}
 [ -e "$FILE" ] || exit 0
 [ -f "$FILE" ] && [ ! -L "$FILE" ] || exit 1
 [ "$(/usr/bin/stat -f %z "$FILE")" -le 65536 ] || exit 1
-/usr/bin/plutil -convert xml1 -o /dev/null "$FILE" >/dev/null 2>&1 || exit 1
+# Validate a dictionary root; a malformed root array previously looked like a
+# missing optional key. No contents (including secrets) leave this user pipe.
+/usr/bin/plutil -convert xml1 -o - "$FILE" 2>/dev/null | /usr/bin/awk '
+    /^<plist[ >]/ {root=1; next}
+    root {sub(/^[[:space:]]+/, ""); ok=($0~/^<dict[\/>]/); exit}
+    END {exit !ok}
+' || exit 1
 # Older proxy versions without a DC array use compiled-in defaults.
 TYPE=$(/usr/bin/plutil -type dc_ip "$FILE" 2>/dev/null) || exit 0
 [ "$TYPE" = array ] || exit 1
@@ -25,7 +31,7 @@ while [ "$I" -lt "$COUNT" ]; do
             if ($0 !~ /^[0-9]+:[0-9.]+$/) {bad=1; next}
             n=split($0,b,":"); if(n!=2) {bad=1; next}
             if (split(b[2],a,"\\.")!=4) {bad=1; next}
-            for(i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || length(a[i])>3 || a[i]+0>255) bad=1
+            for(i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || length(a[i])>3 || a[i]+0>255 || (length(a[i])>1 && a[i]~/^0/)) bad=1
             if (!bad) out=sprintf("%d.%d.%d.%d",a[1],a[2],a[3],a[4])
         }
         END {if(bad || NR!=1)exit 1; print out}

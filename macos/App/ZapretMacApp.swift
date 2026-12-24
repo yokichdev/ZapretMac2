@@ -12,11 +12,6 @@ private func executeWithPrivileges(
     _ pipe: UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>
 ) -> OSStatus
 
-struct Strategy {
-    let id: String
-    let name: String
-}
-
 @main
 struct ZapretPortMain {
     static func main() {
@@ -51,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cancellingTest = false
     private var authorization: AuthorizationRef?
     private var instanceLock: Int32 = -1
+    private var service=PortServiceSnapshot.unknown
+    private var servicePollInFlight=false
+    private var serviceGeneration=0
+    private var stateStore:PortStateStore { PortStateStore(root:dataRoot) }
 
 
     private var dataRoot: URL {
@@ -64,9 +63,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
+            try stateStore.prepare()
             try lockApplication()
+            // Verify the catalog and built-in list files before copying defaults.
+            let startupFiles=Set(TrustedPayload.files.map{$0.0}.filter{ $0.hasPrefix("strategies/") || $0.hasPrefix("default-lists/") })
+            try PortCore.verifyPayload(payloadURL,subset:startupFiles)
+            strategies=try PortCore.catalog(payloadURL)
             try initializeUserData()
-            strategies = try PortCore.catalog(payloadURL)
         } catch {
             NSApp.activate(ignoringOtherApps:true)
             let alert = NSAlert()
@@ -79,14 +82,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         buildMenu()
         refreshMenu()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        pollService()
+        timer = Timer.scheduledTimer(withTimeInterval:2,repeats:true) { [weak self] _ in
             self?.refreshMenu()
+            self?.pollService()
         }
 
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        refreshMenu()
+    func menuNeedsUpdate(_ menu:NSMenu) {
+        refreshMenu(); pollService()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -105,10 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func lockApplication() throws {
-        try fileManager.createDirectory(at:dataRoot,withIntermediateDirectories:true)
         let path = dataRoot.appendingPathComponent(".ui.lock").path
         let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
         guard fd >= 0 else { throw PortIssue("Не удалось создать файл блокировки интерфейса") }
+        var st=stat()
+        guard fstat(fd,&st)==0, (st.st_mode&mode_t(S_IFMT))==mode_t(S_IFREG), st.st_uid==getuid() else {
+            close(fd); throw PortIssue("Необычный файл блокировки интерфейса")
+        }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd); throw PortIssue("Другой экземпляр ZapretPort уже открыт")
         }
@@ -116,22 +124,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func initializeUserData() throws {
-        let lists = dataRoot.appendingPathComponent("lists", isDirectory: true)
-        try fileManager.createDirectory(at: lists, withIntermediateDirectories: true)
-        let defaults = payloadURL.appendingPathComponent("default-lists", isDirectory: true)
-        for name in try fileManager.contentsOfDirectory(atPath: defaults.path) {
-            let target = lists.appendingPathComponent(name)
-            if !fileManager.fileExists(atPath: target.path) {
-                try fileManager.copyItem(at: defaults.appendingPathComponent(name), to: target)
+        let defaults=payloadURL.appendingPathComponent("default-lists",isDirectory:true)
+        for name in PortCore.lists {
+            let bytes=try PortCore.readBytes(defaults.appendingPathComponent(name),max:8*1024*1024)
+            try stateStore.createIfAbsent(name,data:bytes,list:true)
+        }
+        try stateStore.createIfAbsent("selected-strategy",data:Data("general-simple-fake\n".utf8))
+        try stateStore.createIfAbsent("ipset-mode",data:Data("none\n".utf8))
+        // Preserve invalid values rather than overwriting them silently.
+        // The menu shows no selected option until the user chooses a valid one.
+        _=try stateStore.read("selected-strategy",max:128)
+        _=try stateStore.read("ipset-mode",max:64)
+    }
+
+    private func pollService() {
+        guard !servicePollInFlight, !busy else { return }
+        servicePollInFlight=true
+        let generation=serviceGeneration
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            let snapshot=PortServiceQuery.fetch()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.servicePollInFlight=false
+                if generation==self.serviceGeneration { self.service=snapshot; self.refreshMenu() }
             }
         }
-        let strategyFile = dataRoot.appendingPathComponent("selected-strategy")
-        if !fileManager.fileExists(atPath: strategyFile.path) {
-            try writeState("general-simple-fake", to: strategyFile)
-        }
-        let ipsetFile = dataRoot.appendingPathComponent("ipset-mode")
-        if !fileManager.fileExists(atPath: ipsetFile.path) {
-            try writeState("none", to: ipsetFile)
+    }
+
+    private func withFreshService(_ action:@escaping (PortServiceSnapshot)->Void) {
+        guard !busy && !testing else { return }
+        busy=true; serviceGeneration+=1; refreshMenu()
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            let snapshot=PortServiceQuery.fetch()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.service=snapshot; self.busy=false; self.refreshMenu()
+                action(snapshot)
+            }
         }
     }
 
@@ -194,35 +223,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshMenu() {
         guard statusItem != nil else { return }
-        let state = serviceState()
-        let running = state.loaded
-        startStopItem.title = running ? (state.interfaceReady ? "Остановить" : "Остановить (не готово)") : "Запустить"
-        statusItem.button?.image = statusIcon(running: state.interfaceReady)
-        statusItem.button?.toolTip = running ? (state.interfaceReady ? "Служба и интерфейс ZapretPort активны; доступность сети отдельно не проверена" : "Служба загружена, но интерфейс ZapretPort не готов") : "Служба ZapretPort остановлена"
-        let selectedStrategy = readState(from: dataRoot.appendingPathComponent("selected-strategy"))
-        for item in strategyItems {
-            item.state = item.representedObject as? String == selectedStrategy ? .on : .off
-            item.isEnabled = !busy
+        let state=service
+        let compatible=state.installedVersion==currentVersion
+        switch state.phase {
+        case .unknown: startStopItem.title="Статус службы недоступен"
+        case .stopped: startStopItem.title="Запустить"
+        case .loadedNotReady: startStopItem.title="Остановить (не готово)"
+        case .ready: startStopItem.title="Остановить"
         }
-        let selectedIPSet = readState(from: dataRoot.appendingPathComponent("ipset-mode"))
-        for item in ipsetItems {
-            item.state = item.representedObject as? String == selectedIPSet ? .on : .off
-            item.isEnabled = !busy
-        }
-        startStopItem.isEnabled = !busy
-        if testing {
-            let progress = readState(from: dataRoot.appendingPathComponent("strategy-test-progress"))
-            if cancellingTest {
-                testItem.title = "Остановка теста…"
-            } else {
-                testItem.title = progress.isEmpty ? "Остановить" : "Остановить — \(progress)"
-            }
+        statusItem.button?.image=statusIcon(running:state.phase == .ready)
+        if state.loaded && !compatible {
+            statusItem.button?.toolTip="Установлена другая версия. Останови и запусти из этого приложения для обновления."
         } else {
-            testItem.title = "Тест стратегий"
+            switch state.phase {
+            case .unknown: statusItem.button?.toolTip="Не удалось проверить состояние launchd"
+            case .stopped: statusItem.button?.toolTip="Служба ZapretPort остановлена"
+            case .ready: statusItem.button?.toolTip="Служба и интерфейс активны; доступность сети отдельно не проверена"
+            case .loadedNotReady: statusItem.button?.toolTip="Служба загружена, но интерфейс не готов"
+            }
         }
-        testItem.isEnabled = testing ? !cancellingTest : !busy
-        versionItem.title = versionTitle
-        versionItem.isEnabled = false
+        let selectedStrategy=readState("selected-strategy",max:128)
+        let selectedIPSet=readState("ipset-mode",max:64)
+        let canEdit = !busy && state.phase != .unknown && (!state.loaded || compatible)
+        for item in strategyItems {
+            item.state=item.representedObject as? String==selectedStrategy ? .on:.off
+            item.isEnabled=canEdit
+        }
+        for item in ipsetItems {
+            item.state=item.representedObject as? String==selectedIPSet ? .on:.off
+            item.isEnabled=canEdit
+        }
+        startStopItem.isEnabled = !busy && state.phase != .unknown
+        if testing {
+            let progress=readState("strategy-test-progress",max:4096)
+            testItem.title=cancellingTest ? "Остановка теста…" : (progress.isEmpty ? "Остановить" : "Остановить — "+progress)
+        } else { testItem.title=compatible ? "Тест стратегий":"Тест стратегий (сначала обнови службу)" }
+        testItem.isEnabled=testing ? !cancellingTest : (!busy && compatible && state.phase != .unknown)
+        versionItem.title=versionTitle
+        versionItem.isEnabled=false
     }
 
     private func statusIcon(running: Bool) -> NSImage {
@@ -251,68 +289,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    private func serviceState() -> (loaded: Bool, interfaceReady: Bool) {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["print", "system/local.yokich.zapretport"]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let output = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
-            process.waitUntilExit()
-            let loaded = process.terminationStatus == 0
-            let active = output.split(whereSeparator: \.isNewline).first(where: {
-                $0.trimmingCharacters(in:.whitespaces).hasPrefix("state = ")
-            })?.trimmingCharacters(in:.whitespaces) == "state = running"
-            return (loaded, loaded && active && if_nametoindex("utun50") != 0)
-        } catch { return (false,false) }
-    }
-    private func isRunning() -> Bool { serviceState().loaded }
-
-    private func readState(from url: URL) -> String {
-        guard let value = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func writeState(_ value: String, to url: URL) throws {
-        try (value + "\n").write(to: url, atomically: true, encoding: .utf8)
+    private func readState(_ name:String,max:Int=4096)->String {
+        (try? stateStore.read(name,max:max).trimmingCharacters(in:.whitespacesAndNewlines)) ?? ""
     }
 
     @objc private func toggleService() {
-        guard !busy && !testing else { return }
-        if isRunning() {
-            runPrivileged(script: "stop.sh", arguments: [])
-        } else {
-            runPrivileged(script: "install.sh", arguments: [dataRoot.path])
+        withFreshService { [weak self] state in
+            guard let self else { return }
+            if state.phase == .unknown { self.showError("Не удалось определить состояние службы. Повтори попытку."); return }
+            if state.loaded { self.runPrivileged(script:"stop.sh",arguments:[]) }
+            else {
+                let profile=self.readState("selected-strategy",max:128)
+                let mode=self.readState("ipset-mode",max:64)
+                guard self.strategies.contains(where:{$0.id==profile}), ["none","loaded","any"].contains(mode) else {
+                    self.showError("Выбери корректную стратегию и режим IPSet перед запуском."); return
+                }
+                self.runPrivileged(script:"install.sh",arguments:[self.dataRoot.path])
+            }
         }
     }
 
-    @objc private func selectStrategy(_ sender: NSMenuItem) {
-        guard !busy && !testing, let id = sender.representedObject as? String else { return }
-        applySetting(id, file:"selected-strategy")
+    @objc private func selectStrategy(_ sender:NSMenuItem) {
+        guard let id=sender.representedObject as? String, strategies.contains(where:{$0.id==id}) else { return }
+        applySetting(id,file:"selected-strategy")
     }
-    @objc private func selectIPSet(_ sender: NSMenuItem) {
-        guard !busy && !testing, let mode = sender.representedObject as? String else { return }
-        applySetting(mode, file:"ipset-mode")
+    @objc private func selectIPSet(_ sender:NSMenuItem) {
+        guard let mode=sender.representedObject as? String, ["none","loaded","any"].contains(mode) else { return }
+        applySetting(mode,file:"ipset-mode")
     }
-    private func applySetting(_ value: String, file: String) {
-        let url = dataRoot.appendingPathComponent(file)
-        let previous = readState(from:url)
-        do {
-            try writeState(value,to:url)
-            refreshMenu()
-            if isRunning() {
-                runPrivileged(script:"restart.sh",arguments:[]) { [weak self] failure in
-                    guard let self, failure != nil else { return }
-                    // Restore the configuration (and do not silently claim the running service
-                    // has recovered; the restart script verifies and stops on failure).
-                    do { try self.writeState(previous,to:url); self.refreshMenu() }
-                    catch { self.showError("Не удалось восстановить настройку: "+error.localizedDescription) }
-                }
+    private func applySetting(_ value:String,file:String) {
+        withFreshService { [weak self] state in
+            guard let self else { return }
+            guard state.phase != .unknown else { self.showError("Состояние службы неизвестно; настройка не изменена."); return }
+            guard !state.loaded || state.installedVersion==self.currentVersion else {
+                self.showError("Сначала останови старую службу и запусти её из этой версии."); return
             }
-        } catch { showError(error.localizedDescription) }
+            do {
+                let previous=try self.stateStore.read(file,max:128).trimmingCharacters(in:.whitespacesAndNewlines)
+                if previous != value { try self.stateStore.set(file,value) }
+                else if !state.loaded { return }
+                self.refreshMenu()
+                if state.loaded {
+                    self.runPrivileged(script:"restart.sh",arguments:[]) { [weak self] failure in
+                        guard let self, failure != nil else { return }
+                        do {
+                            let latest=try self.stateStore.read(file,max:128).trimmingCharacters(in:.whitespacesAndNewlines)
+                            guard latest==value else { throw PortIssue("Настройка уже изменена другим процессом; откат отменён.") }
+                            if previous != value { try self.stateStore.set(file,previous) }
+                            self.refreshMenu()
+                        } catch { self.showError("Не удалось восстановить настройку: "+error.localizedDescription) }
+                    }
+                }
+            } catch { self.showError(error.localizedDescription) }
+        }
     }
 
     @objc private func uninstallService() {
@@ -339,23 +368,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard alert.runModal() == .alertSecondButtonReturn, let name = choice.titleOfSelectedItem else { return }
         do {
             let text = try PortCore.normalizeList(url,name:name)
-            let target = dataRoot.appendingPathComponent("lists").appendingPathComponent(name)
-            if let old = try? Data(contentsOf:target) { try old.write(to:target.appendingPathExtension("previous"), options:.atomic) }
-            try text.write(to:target,atomically:true,encoding:.utf8)
+            try stateStore.replaceList(name,normalized:text)
             showInformation("Сохранён "+name+": "+String(text.split(separator:"\n").count)+" записей.")
         } catch { showError(error.localizedDescription) }
     }
     @objc private func showCatalog() {
         let u = payloadURL.appendingPathComponent("windows-audit.json")
         do {
-            let rows = try JSONDecoder().decode([WindowsRecord].self,from:Data(contentsOf:u))
+            try PortCore.verifyPayload(payloadURL,subset:["windows-audit.json"])
+            let rows=try JSONDecoder().decode([WindowsRecord].self,from:PortCore.readBytes(u,max:500000))
             let missing = rows.filter { $0.nativePreset == nil }.map { $0.name }.joined(separator:", ")
             showInformation("Нативных профилей: "+String(strategies.count)+". BAT в Windows: "+String(rows.count)+".\nБез одноимённого Mac-профиля: "+missing+".\n\n"+PortCore.limitations)
         } catch { showError(error.localizedDescription) }
     }
 
     @objc private func openLists() {
-        NSWorkspace.shared.open(dataRoot.appendingPathComponent("lists", isDirectory: true))
+        do { NSWorkspace.shared.open(try stateStore.listDirectory()) }
+        catch { showError(error.localizedDescription) }
     }
 
     private var currentVersion: String {
@@ -368,10 +397,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func testStrategies() {
         let report = dataRoot.appendingPathComponent("strategy-test.txt")
-        let cancel = dataRoot.appendingPathComponent("strategy-test-cancel")
         if testing {
             do {
-                try Data().write(to: cancel, options: .atomic)
+                try stateStore.signal("strategy-test-cancel")
                 cancellingTest = true
                 refreshMenu()
             } catch {
@@ -379,17 +407,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
+        guard !busy, service.installedVersion==currentVersion else {
+            showError("Сначала установи и запусти службу этой версии."); return
+        }
+        NSApp.activate(ignoringOtherApps:true)
+        let alert=NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Тест стратегий"
+        alert.messageText="Тест стратегий"
         alert.informativeText = "Проверка будет выполняться в фоне, повторное нажатие остановит тест."
         alert.addButton(withTitle: "Запустить")
         alert.addButton(withTitle: "Отмена")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        try? fileManager.removeItem(at: report)
-        try? fileManager.removeItem(at: cancel)
-        testing = true
+        do {
+            try stateStore.removeIfPresent("strategy-test.txt")
+            try stateStore.removeIfPresent("strategy-test-cancel")
+        } catch { showError(error.localizedDescription); return }
+        testing=true
         cancellingTest = false
         runPrivileged(
             script: "test-strategies.sh",
@@ -399,14 +432,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let wasCancelled = self.cancellingTest
             self.testing = false
             self.cancellingTest = false
-            try? self.fileManager.removeItem(at: cancel)
+            try? self.stateStore.removeIfPresent("strategy-test-cancel")
             self.refreshMenu()
             guard failure == nil else { return }
             if wasCancelled {
                 self.showInformation("Тест остановлен. Настройки восстановлены.")
                 return
             }
-            guard let text = try? String(contentsOf: report, encoding: .utf8) else {
+            guard let text=try? self.stateStore.read("strategy-test.txt",max:1024*1024) else {
                 self.showError("Отчёт тестирования не найден")
                 return
             }
@@ -424,9 +457,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func runPrivileged(script: String, arguments: [String], completion: ((String?) -> Void)? = nil) {
         if busy { return }
-        busy = true
+        busy=true
+        serviceGeneration+=1
         refreshMenu()
-        let payload = payloadURL
+        let payload=payloadURL
         let dataArguments = arguments
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -436,12 +470,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Root never executes a script from the user's writable bundle or temp tree.
                 // Copy only allowlisted files first; hash the private copies before executing.
                 let quote = self.shellQuote
-                var lines = ["set -eu", "umask 077", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                var lines = ["set -eu", "umask 077", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin", "unset ZPORT_OPERATION_HELD",
                     "work=$(/usr/bin/mktemp -d /private/var/tmp/zapretport.XXXXXXXX)",
                     "trap '/bin/rm -rf \"$work\"' EXIT", "cd \"$work\""]
                 let owner = getuid()
                 guard owner >= 500 else { throw PortIssue("Приложение должно работать от обычного пользователя") }
-                for (relative, digest, size) in TrustedPayload.files {
+                let minimal:Set<String>
+                switch script {
+                case "stop.sh": minimal=["stop.sh","lifecycle.sh"]
+                case "restart.sh": minimal=["restart.sh","health.sh","stop.sh","lifecycle.sh","VERSION"]
+                case "uninstall.sh": minimal=["uninstall.sh","stop.sh","lifecycle.sh"]
+                case "test-strategies.sh": minimal=["test-strategies.sh","lifecycle.sh","VERSION"]
+                default: minimal=Set(TrustedPayload.files.map{$0.0})
+                }
+                try PortCore.verifyPayload(payload,subset:minimal)
+                for (relative,digest,size) in TrustedPayload.files where minimal.contains(relative) {
                     let source = payload.appendingPathComponent(relative)
                     let dest = "./" + relative
                     lines.append("/bin/mkdir -p "+quote((dest as NSString).deletingLastPathComponent))
@@ -459,19 +502,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let result = try self.executePrivileged(command:"(\n"+lines.joined(separator:"\n")+"\n) 2>&1")
                 if result.status != 0 {
                     failure = result.output.isEmpty ? "Операция не выполнена" : result.output
-                    let diagnostics = self.serviceDiagnostics()
-                    if !diagnostics.isEmpty {
-                        failure = (failure ?? "Операция не выполнена") + "\n\n" + diagnostics
-                    }
+
                 }
             } catch {
                 failure = error.localizedDescription
             }
             DispatchQueue.main.async {
-                self.busy = false
+                self.busy=false
+                self.service = .unknown
                 self.refreshMenu()
-                if let failure { self.showError(failure) }
                 completion?(failure)
+                self.pollService()
+                if let failure { self.showError(failure) }
             }
         }
     }
@@ -495,7 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let arguments = calloc(3, MemoryLayout<UnsafeMutablePointer<CChar>>.stride)!
             .bindMemory(to: UnsafeMutablePointer<CChar>.self, capacity: 3)
         arguments[0] = strdup("-c")!
-        let marker = "ZAPRET_EXIT_STATUS="
+        let marker="ZAPRET_EXIT_STATUS_"+UUID().uuidString+"="
         let wrappedCommand = command + "\nresult=$?\nprintf '\\n" + marker + "%d\\n' \"$result\""
         arguments[1] = strdup(wrappedCommand)!
         defer {
@@ -510,36 +552,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard executeStatus == errAuthorizationSuccess, let pipe else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(executeStatus))
         }
-        var output = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var output=PortOperationOutput()
+        var buffer=[UInt8](repeating:0,count:4096)
         while true {
-            let count = fread(&buffer, 1, buffer.count, pipe)
-            if count == 0 { break }
-            output.append(buffer, count: count)
+            let count=fread(&buffer,1,buffer.count,pipe)
+            if count==0 { break }
+            output.append(Data(buffer.prefix(count)))
         }
+        let failed=ferror(pipe) != 0
         fclose(pipe)
-        var text = String(data: output, encoding: .utf8) ?? ""
-        guard let range = text.range(of: marker, options: .backwards) else { return (1, text) }
-        let statusText = text[range.upperBound...].prefix { $0.isNumber }
-        let exitStatus = Int32(statusText) ?? 1
-        text.removeSubrange(range.lowerBound...)
-        return (exitStatus, text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return output.finish(marker:marker,readFailed:failed)
     }
 
     private func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private func serviceDiagnostics() -> String {
-        let root = URL(fileURLWithPath: "/Library/Application Support/ZapretPort", isDirectory: true)
-        for name in ["engine.log", "zapret.log"] {
-            let url = root.appendingPathComponent(name)
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                let lines = text.split(whereSeparator: \.isNewline).suffix(18)
-                if !lines.isEmpty { return lines.joined(separator: "\n") }
-            }
-        }
-        return ""
     }
 
     private func showError(_ message: String) {

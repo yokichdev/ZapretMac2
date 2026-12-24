@@ -21,6 +21,7 @@ OWNER_UID=$(/usr/bin/id -u "$USERNAME")
 read_user_file() {
     /usr/bin/sudo -n -u "#$OWNER_UID" -H /bin/sh -c '
         [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+        [ "$(/usr/bin/stat -f %z "$1")" -lt "$2" ] || exit 1
         /usr/bin/head -c "$2" "$1"
     ' sh "$1" "$2"
 }
@@ -39,12 +40,15 @@ cleanup_generation() {
     /bin/rm -f "$ZPORT_OWNER" || rc=1
     return "$rc"
 }
+own_child() {
+    /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/awk -v parent="$$" '$1==parent{found=1} END{exit !found}'
+}
 cleanup() {
     rc=$?
     trap - EXIT INT TERM HUP
-    if [ -n "$WATCHDOG_PID" ]; then kill "$WATCHDOG_PID" >/dev/null 2>&1 || true; fi
+    if [ -n "$WATCHDOG_PID" ] && own_child "$WATCHDOG_PID"; then kill "$WATCHDOG_PID" >/dev/null 2>&1 || true; fi
     with_pf_lock cleanup_generation || rc=1
-    if [ -n "$ENGINE_PID" ]; then kill "$ENGINE_PID" >/dev/null 2>&1 || true; fi
+    if [ -n "$ENGINE_PID" ] && own_child "$ENGINE_PID"; then kill "$ENGINE_PID" >/dev/null 2>&1 || true; fi
     if [ -n "$WATCHDOG_PID" ]; then wait "$WATCHDOG_PID" >/dev/null 2>&1 || true; fi
     if [ -n "$ENGINE_PID" ]; then wait "$ENGINE_PID" >/dev/null 2>&1 || true; fi
     if [ -n "$DRY_CONFIG" ]; then /bin/rm -f "$DRY_CONFIG" || rc=1; fi
@@ -54,6 +58,24 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 with_pf_lock init_generation
 
+TEST_ACTIVE=0
+if read_test_session; then
+    [ "$TEST_SESSION_UID" = "$OWNER_UID" ] || { echo 'Тест относится к другому пользователю.' >&2; exit 1; }
+    # During baseline discovery the test intentionally keeps the service stopped.
+    [ "$TEST_SESSION_STRATEGY" != - ] || exit 0
+    TEST_ACTIVE=1
+    ACTIVE_TEST_PID=$TEST_SESSION_PID
+    ACTIVE_TEST_IDENTITY=$TEST_SESSION_IDENTITY
+    ACTIVE_TEST_WAS_RUNNING=$TEST_SESSION_WAS_RUNNING
+else
+    TEST_SESSION_RC=$?
+    case "$TEST_SESSION_RC" in
+        1) ;;
+        3) [ "$TEST_SESSION_WAS_RUNNING" = 1 ] || exit 0 ;; # interrupted, originally stopped
+        *) echo 'Некорректный маркер теста; перехват не включён.' >&2; exit 0 ;;
+    esac
+fi
+
 PHYSICAL_IFACE=$(/sbin/route -n get default | /usr/bin/awk '/interface:/{print $2; exit}')
 GATEWAY=$(/sbin/route -n get default | /usr/bin/awk '/gateway:/{print $2; exit}')
 if [ -z "$PHYSICAL_IFACE" ] || [ -z "$GATEWAY" ]; then exit 1; fi
@@ -61,7 +83,8 @@ if [ -z "$PHYSICAL_IFACE" ] || [ -z "$GATEWAY" ]; then exit 1; fi
 # optional DC list under the owner's UID; only validated IPv4 literals emerge.
 # If parsing fails, leave the network alone instead of risking interception.
 TG_CONFIG="/Users/$USERNAME/Library/Application Support/TgWsProxy/config.json"
-DC_IPS=$(/usr/bin/sudo -n -u "#$OWNER_UID" -H "$BASE/proxy-dc.sh" "$TG_CONFIG") || {
+read_dc() { /usr/bin/sudo -n -u "#$OWNER_UID" -H "$BASE/proxy-dc.sh" "$TG_CONFIG"; }
+DC_IPS=$(read_dc) || {
     echo 'Не удалось прочитать список DC TG WS Proxy; перехват не включён.' >&2; exit 1
 }
 PF_RULES=$(printf '%s' "$DC_IPS" | "$BASE/pf-rules.sh" "$PHYSICAL_IFACE") || exit 1
@@ -81,7 +104,11 @@ if /sbin/route -n get -inet6 default >/var/run/zapret-port.route6 2>/dev/null; t
 fi
 /bin/rm -f /var/run/zapret-port.route6
 
-STRATEGY=$(read_user_file "$DATA_ROOT/selected-strategy" 128 | /usr/bin/tr -d '[:space:]')
+if [ "$TEST_ACTIVE" -eq 1 ]; then
+    STRATEGY=$TEST_SESSION_STRATEGY
+else
+    STRATEGY=$(read_user_file "$DATA_ROOT/selected-strategy" 129) || { echo 'Не удалось прочитать профиль.' >&2; exit 1; }
+fi
 if ! printf '%s\n' "$STRATEGY" | /usr/bin/grep -Eq '^general(-[a-z0-9]+)*$' || [ ! -f "$BASE/strategies/$STRATEGY.conf.in" ]; then
     echo "Неизвестный профиль" >&2; exit 1
 fi
@@ -104,7 +131,9 @@ for NAME in list-general.txt list-general-user.txt list-google.txt list-exclude.
     /bin/mv "$RUNTIME_LISTS/$NAME.tmp" "$RUNTIME_LISTS/$NAME"
 done
 
-IPSET_MODE=$(read_user_file "$DATA_ROOT/ipset-mode" 32 | /usr/bin/tr -d '[:space:]')
+if [ "$TEST_ACTIVE" -eq 1 ]; then IPSET_MODE=any; else
+    IPSET_MODE=$(read_user_file "$DATA_ROOT/ipset-mode" 33) || { echo 'Не удалось прочитать IPSet.' >&2; exit 1; }
+fi
 case "$IPSET_MODE" in
     loaded) IPSET="$RUNTIME_LISTS/ipset-all.txt" ;;
     any) IPSET="$BASE/ipset-any.txt" ;;
@@ -138,19 +167,26 @@ export ZAPRET_UTUN_UNIT=51
 "$BASE/bin/zport-engine" @/var/run/zapret-port.conf >>"$BASE/engine.log" 2>&1 &
 ENGINE_PID=$!
 
+route_unchanged() {
+    current_iface=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')
+    current_gateway=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')
+    [ "$current_iface" = "$PHYSICAL_IFACE" ] && [ "$current_gateway" = "$GATEWAY" ]
+}
 I=0
-while ! /sbin/ifconfig utun50 >/dev/null 2>&1; do
+# Opening UTUN/BPF precedes the engine's privilege drop. A different process
+# winning the utun50 race must never have its interface configured by us.
+while ! engine_ready "$ENGINE_PID" "$$" || ! /sbin/ifconfig utun50 >/dev/null 2>&1; do
     I=$((I + 1))
     if ! kill -0 "$ENGINE_PID" 2>/dev/null || [ "$I" -gt 100 ]; then exit 1; fi
     sleep 0.1
 done
-kill -0 "$ENGINE_PID" 2>/dev/null || exit 1
+engine_ready "$ENGINE_PID" "$$" && route_unchanged || exit 1
 /sbin/ifconfig utun50 10.77.0.1 10.77.0.2 netmask 255.255.255.255 up
 "$BASE/watchdog.sh" $$ "$ENGINE_PID" &
 WATCHDOG_PID=$!
 
 enable_own_intercept() {
-    own_generation "$$" || return 1
+    own_generation "$$" && engine_ready "$ENGINE_PID" "$$" && route_unchanged || return 1
     # Syntax-check the exact rules without loading them before acquiring PF.
     printf '%s\n' "$PF_RULES" | /sbin/pfctl -n -a "$ZPORT_ANCHOR" -f - || return 1
     # Always acquire our own PF reference, even if another app enabled PF.
@@ -162,10 +198,27 @@ enable_own_intercept() {
 }
 with_pf_lock enable_own_intercept
 
+intercept_ready diagnose || exit 1
+CHECK_TICK=0
 while kill -0 "$ENGINE_PID" 2>/dev/null; do
     sleep 2
-    CURRENT_IFACE=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')
-    CURRENT_GATEWAY=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')
-    if [ "$CURRENT_IFACE" != "$PHYSICAL_IFACE" ] || [ "$CURRENT_GATEWAY" != "$GATEWAY" ]; then exit 1; fi
+    route_unchanged || exit 1
+    if [ "$TEST_ACTIVE" -eq 1 ]; then
+        if ! read_test_session || [ "$TEST_SESSION_PID" != "$ACTIVE_TEST_PID" ] || [ "$TEST_SESSION_IDENTITY" != "$ACTIVE_TEST_IDENTITY" ]; then
+            # The tester was killed or finished. Do not retain its temporary
+            # settings. Restore by restart only if the service was initially on.
+            [ "$ACTIVE_TEST_WAS_RUNNING" = 1 ] && exit 1
+            exit 0
+        fi
+    fi
+    CHECK_TICK=$((CHECK_TICK+1))
+    if [ "$CHECK_TICK" -ge 5 ]; then
+        CHECK_TICK=0
+        intercept_ready diagnose || exit 1
+        # When TG WS Proxy changes its DC list, reload the exclusions instead of
+        # continuing to intercept the newly selected direct connection.
+        NEW_DC=$(read_dc) || { echo 'Конфигурация TG WS Proxy изменилась и не читается.' >&2; exit 1; }
+        [ "$NEW_DC" = "$DC_IPS" ] || exit 1
+    fi
 done
 exit 1

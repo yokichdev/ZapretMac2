@@ -1,6 +1,7 @@
 /* Deterministic ASan/UBSan regression on synthetic UTUN byte buffers.
  * Never opens any network device. */
 #include "../nfq/port_ingress.h"
+#include "../nfq/proto_bounds.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,24 @@ int main(void) {
             assert(n>=24 && p.bytes==f+4 && p.length==n-4);
             if(p.version==4) assert(n>=24 && (f[4]&15)>=5 && ((size_t)f[6]<<8|f[7])==n-4);
             else { assert(p.version==6 && n>=44 && (((size_t)f[8]<<8|f[9])+44u)==n); }
+        }
+        // Pure helper: short and unaligned synthetic arrays must not cause
+        // out-of-bounds or unaligned struct reads while validating/checksumming.
+        if (n) {
+            uint8_t *ip=f+(i&1u); size_t len=n-(i&1u);
+            if (zbound_ipv4(ip,len)) assert(len>=20 && zbound_be16(ip+2)<=len);
+            if (zbound_ipv6(ip,len)) assert(len>=40 && zbound_be16(ip+4)<=len-40);
+            if (zbound_udp(ip,len)) assert(len>=8 && zbound_be16(ip+4)>=8);
+            if (zbound_tcp(ip,len)) assert(len>=20 && ((size_t)(ip[12]>>4)*4u)<=len);
+            int ok=zport_ipv4_fix_checksum(ip,len);
+            if (ok) {
+                size_t ihl=zport_ipv4_header_length(ip,len);
+                assert(ihl>=20 && ihl<=len);
+                uint32_t sum=0;
+                for(size_t j=0;j<ihl;j+=2) sum+=((uint32_t)ip[j]<<8)|ip[j+1];
+                while (sum>>16) sum=(sum&65535u)+(sum>>16);
+                assert(sum==65535u);
+            }
         }
         free(f);
     }

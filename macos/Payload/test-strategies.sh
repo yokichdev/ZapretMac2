@@ -1,5 +1,10 @@
 #!/bin/sh
 set -u
+umask 077
+export LC_ALL=C
+. "$(/usr/bin/dirname "$0")/lifecycle.sh"
+operation_guard "$@"
+clear_stale_test_session || exit 1
 
 SOURCE=$1
 DATA_ROOT=$2
@@ -13,6 +18,9 @@ case "$USERNAME" in ''|*[!A-Za-z0-9._-]*|.|..|-*) exit 1 ;; esac
 [ "$(/usr/bin/id -u "$USERNAME")" = "$TEST_UID" ] && [ "$TEST_UID" -ge 500 ] && [ "$(/usr/bin/id -g "$USERNAME")" = "$TEST_GID" ] || exit 1
 # A diagnostic must not create/replace an installation. Install once from the UI first.
 [ -x "$BASE/run.sh" ] && [ -x "$BASE/health.sh" ] && [ -f "/Library/LaunchDaemons/local.yokich.zapretport.plist" ] || { echo "Сначала один раз запусти сервис из приложения." >&2; exit 1; }
+[ -f "$SOURCE/VERSION" ] && [ -f "$BASE/VERSION" ] && /usr/bin/cmp -s "$SOURCE/VERSION" "$BASE/VERSION" || { echo 'Сначала переустанови службу этой версии.' >&2; exit 1; }
+INSTALLED_ROOT=$(/usr/bin/plutil -extract ProgramArguments.1 raw -expect string -o - /Library/LaunchDaemons/local.yokich.zapretport.plist 2>/dev/null) || exit 1
+[ "$INSTALLED_ROOT" = "$DATA_ROOT" ] || { echo 'Служба настроена для другого пользователя.' >&2; exit 1; }
 SOURCE=$BASE
 CANCEL="$DATA_ROOT/strategy-test-cancel"
 TMP=$(/usr/bin/mktemp -d /tmp/zapretport-test.XXXXXX) || exit 1
@@ -30,26 +38,31 @@ user_write() {
         /bin/mv -f "$tmp" "$root/$name"
     ' sh "$DATA_ROOT" "$1"
 }
-read_state() {
-    run_user /bin/sh -c '[ -f "$1" ] && [ ! -L "$1" ] && /usr/bin/head -c 128 "$1"' sh "$DATA_ROOT/$1"
-}
-ORIGINAL_STRATEGY=$(read_state selected-strategy) || { /bin/rm -rf "$TMP"; exit 1; }
-ORIGINAL_IPSET=$(read_state ipset-mode) || { /bin/rm -rf "$TMP"; exit 1; }
 ORIGINAL_RUNNING=0
 CANCELLED=0
-if /bin/launchctl print system/local.yokich.zapretport >/dev/null 2>&1; then ORIGINAL_RUNNING=1; fi
+SESSION_STARTED=0
+if healthy_engine >/dev/null; then ORIGINAL_RUNNING=1; fi
+TEST_IDENTITY=$(process_identity "$$") || { /bin/rm -rf "$TMP"; exit 1; }
+write_test_state() {
+    session_tmp=$(/usr/bin/mktemp /var/run/zapret-port.test-session.XXXXXXXX) || return 1
+    if ! printf '%s\n' "$$" "$TEST_IDENTITY" "$TEST_UID" "$ORIGINAL_RUNNING" "$1" > "$session_tmp" || ! /bin/mv -f "$session_tmp" "$ZPORT_TEST_STATE"; then
+        /bin/rm -f "$session_tmp"; return 1
+    fi
+}
 set_progress() { printf '%s\n' "$1" | user_write strategy-test-progress; }
 restore() {
     rc=$?
     trap - EXIT INT TERM HUP
-    settings_ok=1
-    set_progress 'Восстановление настроек' || :
-    printf '%s\n' "$ORIGINAL_STRATEGY" | user_write selected-strategy &&
-    printf '%s\n' "$ORIGINAL_IPSET" | user_write ipset-mode || { settings_ok=0; rc=1; }
-    if [ "$ORIGINAL_RUNNING" -eq 1 ] && [ "$settings_ok" -eq 1 ]; then
-        "$BASE/restart.sh" >/dev/null 2>&1 || rc=1
-    else
-        "$BASE/stop.sh" >/dev/null 2>&1 || rc=1
+    set_progress 'Восстановление исходного состояния' || :
+    # Persistent settings were never changed. Stop the test daemon before
+    # removing the override; then restore a previously healthy service.
+    if [ "$SESSION_STARTED" -eq 1 ]; then
+        if "$BASE/stop.sh" >/dev/null 2>&1; then
+            /bin/rm -f "$ZPORT_TEST_STATE" || rc=1
+            if [ "$ORIGINAL_RUNNING" -eq 1 ]; then "$BASE/restart.sh" >/dev/null 2>&1 || rc=1; fi
+        else
+            rc=1 # live daemon will detect owner loss and fail closed/recover original mode
+        fi
     fi
     if [ -f "$REPORT" ]; then user_write strategy-test.txt < "$REPORT" || rc=1; fi
     run_user /bin/rm -f "$DATA_ROOT/strategy-test-progress" "$CANCEL"
@@ -67,7 +80,7 @@ probe_direct() {
     HOST=$1
     IP=$2
     OUT=$3
-    VALUE=$(run_user /usr/bin/curl --noproxy '*' --resolve "$HOST:443:$IP" --connect-timeout 2 --max-time 3 --tlsv1.2 --tls-max 1.2 --http1.1 -sS -o /dev/null -w '%{time_connect}\t%{http_code}\t%{time_total}' "https://$HOST/" 2>/dev/null)
+    VALUE=$(run_user /usr/bin/curl -q --noproxy '*' --resolve "$HOST:443:$IP" --connect-timeout 2 --max-time 3 --tlsv1.2 --tls-max 1.2 --http1.1 -sS -o /dev/null -w '%{time_connect}\t%{http_code}\t%{time_total}' "https://$HOST/" 2>/dev/null)
     STATUS=$?
     OLD_IFS=$IFS
     IFS="$(printf '\t')"
@@ -94,7 +107,9 @@ discover_target() {
     run_user /usr/bin/dig @1.1.1.1 +time=1 +tries=1 +short "$HOST" A >"$DIR/cloudflare" 2>/dev/null &
     run_user /usr/bin/dig @8.8.8.8 +time=1 +tries=1 +short "$HOST" A >"$DIR/google" 2>/dev/null &
     wait
-    /usr/bin/awk '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/' "$DIR/system" "$DIR/cloudflare" "$DIR/google" 2>/dev/null | /usr/bin/sort -u >"$DIR/ips"
+    /usr/bin/awk '
+        /^[0-9.]+$/ { if(split($0,a,"\\.")!=4)next; valid=1; for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/ || length(a[i])>3 || a[i]+0>255 || (length(a[i])>1&&a[i]~/^0/))valid=0; if(valid)print }
+    ' "$DIR/system" "$DIR/cloudflare" "$DIR/google" 2>/dev/null | /usr/bin/sort -u | /usr/bin/head -8 >"$DIR/ips"
     NUMBER=0
     while IFS= read -r IP; do
         NUMBER=$((NUMBER + 1))
@@ -103,7 +118,9 @@ discover_target() {
     wait
     if /bin/ls "$DIR"/probe-* >/dev/null 2>&1; then
         /bin/cat "$DIR"/probe-* | /usr/bin/sort -t "$(printf '\t')" -k1,1n -k2,2n >"$DIR/ranked"
-        LINE=$(/usr/bin/awk -F "$(printf '\t')" '$1 < 2 { print; exit }' "$DIR/ranked")
+        # A baseline failure is precisely what the strategy may repair. Test
+        # a resolved IPv4 even if no baseline TCP/TLS probe succeeds.
+        LINE=$(/usr/bin/head -1 "$DIR/ranked")
         if [ -n "$LINE" ]; then
             printf '%s\n' "$LINE" >"$TMP/selected-$INDEX"
         fi
@@ -130,7 +147,7 @@ curl_test() {
             TLS_ARGS='--tlsv1.3 --tls-max 1.3'
             ;;
     esac
-    VALUE=$(run_user /usr/bin/curl --noproxy '*' --resolve "$HOST:$PORT:$IP" --connect-timeout 2 --max-time 4 --http1.1 $TLS_ARGS -sS -o /dev/null -w '%{http_code}\t%{time_total}' "$URL" 2>/dev/null)
+    VALUE=$(run_user /usr/bin/curl -q --noproxy '*' --resolve "$HOST:$PORT:$IP" --connect-timeout 2 --max-time 4 --http1.1 $TLS_ARGS -sS -o /dev/null -w '%{http_code}\t%{time_total}' "$URL" 2>/dev/null)
     STATUS=$?
     OLD_IFS=$IFS
     IFS="$(printf '\t')"
@@ -157,8 +174,7 @@ ping_test() {
 
 start_strategy() {
     STRATEGY=$1
-    printf '%s\n' "$STRATEGY" | user_write selected-strategy || return 1
-    printf 'any\n' | user_write ipset-mode || return 1
+    write_test_state "$STRATEGY" || return 1
     "$BASE/restart.sh" >"$TMP/restart.log" 2>&1 || return 1
     if cancel_requested; then return 2; fi
     "$BASE/health.sh" >/dev/null
@@ -176,6 +192,8 @@ www.gstatic.com'
 
 : >"$REPORT"
 set_progress 'Подготовка'
+write_test_state - || exit 1
+SESSION_STARTED=1
 "$SOURCE/stop.sh" >/dev/null 2>&1 || { printf 'Ошибка остановки службы\n' >>"$REPORT"; exit 1; }
 INDEX=0
 while IFS= read -r HOST; do
@@ -192,7 +210,7 @@ fi
 
 TLS13=0
 # Detect option availability without requiring an unmodified connection to succeed.
-if run_user /usr/bin/curl --tlsv1.3 --tls-max 1.3 --version >/dev/null 2>&1; then TLS13=1; fi
+if run_user /usr/bin/curl -q --tlsv1.3 --tls-max 1.3 --version >/dev/null 2>&1; then TLS13=1; fi
 
 {
     /bin/date '+%Y-%m-%d %H:%M:%S %z'
@@ -212,7 +230,7 @@ printf '%s\n' "$TARGETS" | while IFS= read -r HOST; do
         RANK=$1
         CONNECT=$2
         IP=$3
-        if [ "$RANK" -eq 0 ]; then STATE='ok'; else STATE='tcp'; fi
+        case "$RANK" in 0) STATE='ok' ;; 1) STATE='tcp' ;; *) STATE='baseline-fail' ;; esac
         printf '%-30s %-15s %s\n' "$HOST" "$IP" "$STATE" >>"$REPORT"
         printf '1\n' >"$TMP/available-$INDEX"
     else

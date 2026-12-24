@@ -14,7 +14,7 @@ EXTRA=$(/usr/bin/awk '
     NF!=1 || $0!~/^[0-9.]+$/ {bad=1; next}
     {
         if(split($0,a,"\\.")!=4) {bad=1; next}
-        for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/||length(a[i])>3||a[i]+0>255) bad=1
+        for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/||length(a[i])>3||a[i]+0>255||(length(a[i])>1&&a[i]~/^0/)) bad=1
         if(!bad){ip=sprintf("%d.%d.%d.%d/32",a[1],a[2],a[3],a[4]); if(!seen[ip]++) out=out ", " ip}
     }
     END {if(bad)exit 1;printf "%s",out}

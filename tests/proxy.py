@@ -32,8 +32,10 @@ with tempfile.TemporaryDirectory() as d:
     assert read({'secret': guess,'dc_ip': []}) == ''
     real = read({'secret':guess, 'dc_ip':['2:149.154.167.220','4:149.154.167.220','3:203.0.113.29']})
     assert real == '149.154.167.220\n149.154.167.220\n203.0.113.29\n'
-    for bad in ['bad', {'x':'2:1.2.3.4'}, [7], ['2:259.1.1.1'], ['2:1.2.3.4\npass in all'], ['2:1.2.3.4/0'], ['2:evil.example'], ['2:1.2.3.4']*33]:
+    for bad in ['bad', {'x':'2:1.2.3.4'}, [7], ['2:259.1.1.1'], ['2:1.2.3.004'], ['2:1.2.3.4\npass in all'], ['2:1.2.3.4/0'], ['2:evil.example'], ['2:1.2.3.4']*33]:
         assert read({'secret':guess,'dc_ip':bad}, ok=False) == ''
+    config.write_text('[]')
+    run(['/bin/sh', str(dc), str(config)],ok=False)
     config.write_text('{not JSON')
     run(['/bin/sh', str(dc), str(config)],ok=False)
     config.unlink(); config.symlink_to('/dev/null')
@@ -42,7 +44,7 @@ with tempfile.TemporaryDirectory() as d:
 render = lambda data='', iface='en0', ok=True: run(['/bin/sh',str(pf),iface],text=data,ok=ok)
 no_custom = render()
 rules = render(real)
-for invalid in ['0.0.0.0/0','1.2.3.4\npass in all','1.2.3.999','1..2.3','1.2.3.4 ']:
+for invalid in ['0.0.0.0/0','1.2.3.004','1.2.3.4\npass in all','1.2.3.999','1..2.3','1.2.3.4 ']:
     assert render(invalid,ok=False) == ''
 for iface in ['utun1','lo0','en0\nrule','en0;do','']:
     assert render(iface=iface,ok=False) == ''

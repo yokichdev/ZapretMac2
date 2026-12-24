@@ -17,9 +17,18 @@ with tempfile.TemporaryDirectory() as d:
         result=subprocess.run([cli,'--doctor'],capture_output=True,timeout=10)
         assert result.returncode==2, (result.returncode,result.stdout,result.stderr)
     p.write_bytes(original)
+    extra=p.parent/'unexpected.txt'
+    extra.write_text('fixture')
+    result=subprocess.run([cli,'--doctor'],capture_output=True,timeout=10)
+    assert result.returncode==2
+    extra.unlink()
+    extra.symlink_to(p)
+    result=subprocess.run([cli,'--doctor'],capture_output=True,timeout=10)
+    assert result.returncode==2
+    extra.unlink()
     result=subprocess.run([cli,'--doctor'],capture_output=True,timeout=10)
     assert result.returncode==0
-    print('Integrity doctor rejects wrong payload length and same-size tampering; restored copy passes')
+    print('Integrity doctor rejects wrong size, same-size tampering, unexpected files and links; restored copy passes')
     cli=app/'Contents/MacOS/ZapretPort'
     f=Path(d)/'check.txt'; rng=random.Random(741)
     for i in range(120):

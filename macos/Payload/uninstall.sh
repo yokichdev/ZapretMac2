@@ -2,6 +2,8 @@
 # Invoked via explicit GUI confirmation; only this fork's system files.
 set -eu
 [ "$(/usr/bin/id -u)" = 0 ] || exit 1
+. "$(/usr/bin/dirname "$0")/lifecycle.sh"
+operation_guard "$@"
 ROOT='/Library/Application Support/ZapretPort'
 PLIST=/Library/LaunchDaemons/local.yokich.zapretport.plist
 [ ! -L "$ROOT" ] && [ ! -L "$PLIST" ] || { echo "Неожиданная символическая ссылка: отмена"; exit 1; }
