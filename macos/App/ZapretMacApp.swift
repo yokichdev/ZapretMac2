@@ -17,31 +17,16 @@ struct Strategy {
     let name: String
 }
 
-struct GitHubRelease: Decodable {
-    let tagName: String
-    let assets: [GitHubReleaseAsset]
-
-    enum CodingKeys: String, CodingKey {
-        case tagName = "tag_name"
-        case assets
-    }
-}
-
-struct GitHubReleaseAsset: Decodable {
-    let name: String
-    let downloadURL: URL
-    let digest: String?
-
-    enum CodingKeys: String, CodingKey {
-        case name
-        case downloadURL = "browser_download_url"
-        case digest
-    }
-}
-
 @main
-struct ZapretMacMain {
+struct ZapretPortMain {
     static func main() {
+        if CommandLine.arguments.count > 1 {
+            do {
+                guard let r = Bundle.main.resourceURL else { throw PortIssue("Нет ресурсов приложения") }
+                try PortCore.run(Array(CommandLine.arguments.dropFirst()),payload:r.appendingPathComponent("Payload"))
+            } catch { FileHandle.standardError.write(Data((error.localizedDescription+"\n").utf8)); exit(2) }
+            return
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -61,21 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var ipsetItems: [NSMenuItem] = []
     private var strategies: [Strategy] = []
     private var timer: Timer?
-    private var updateTimer: Timer?
     private var busy = false
     private var testing = false
     private var cancellingTest = false
-    private var checkingForUpdate = false
-    private var updating = false
-    private var availableRelease: GitHubRelease?
     private var authorization: AuthorizationRef?
+    private var instanceLock: Int32 = -1
 
-    private let releaseURL = URL(string: "https://api.github.com/repos/Flowseal/zapret-mac-discord-youtube/releases")!
-    private let releaseAssetName = "ZapretMac-macOS-universal.zip"
 
     private var dataRoot: URL {
         fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ZapretMac", isDirectory: true)
+            .appendingPathComponent("ZapretPort", isDirectory: true)
     }
 
     private var payloadURL: URL {
@@ -84,33 +64,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
+            try lockApplication()
             try initializeUserData()
-            strategies = try loadStrategies()
+            strategies = try PortCore.catalog(payloadURL)
         } catch {
-            showError(error.localizedDescription)
+            NSApp.activate(ignoringOtherApps:true)
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "ZapretPort"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
             NSApp.terminate(nil)
             return
         }
         buildMenu()
         refreshMenu()
-        showPendingUpdateError()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.refreshMenu()
         }
-        checkForUpdate()
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            self?.checkForUpdate()
-        }
+
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshMenu()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if busy || testing {
+            showInformation("Дождись завершения текущей операции или останови тест.")
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if let authorization {
             AuthorizationFree(authorization, [.destroyRights])
         }
+        if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
+    }
+
+    private func lockApplication() throws {
+        try fileManager.createDirectory(at:dataRoot,withIntermediateDirectories:true)
+        let path = dataRoot.appendingPathComponent(".ui.lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { throw PortIssue("Не удалось создать файл блокировки интерфейса") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd); throw PortIssue("Другой экземпляр ZapretPort уже открыт")
+        }
+        instanceLock = fd
     }
 
     private func initializeUserData() throws {
@@ -133,18 +135,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func loadStrategies() throws -> [Strategy] {
-        let text = try String(contentsOf: payloadURL.appendingPathComponent("strategies.tsv"), encoding: .utf8)
-        return text.split(whereSeparator: \.isNewline).compactMap { line in
-            let fields = line.split(separator: "\t", maxSplits: 1).map(String.init)
-            return fields.count == 2 ? Strategy(id: fields[0], name: fields[1]) : nil
-        }
-    }
-
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.menu = menu
         menu.delegate = self
+        menu.autoenablesItems = false
 
         startStopItem = NSMenuItem(title: "Запустить", action: #selector(toggleService), keyEquivalent: "")
         startStopItem.target = self
@@ -152,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let strategyRoot = NSMenuItem(title: "Выбор стратегии", action: nil, keyEquivalent: "")
         let strategyMenu = NSMenu()
+        strategyMenu.autoenablesItems = false
         for strategy in strategies {
             let item = NSMenuItem(title: strategy.name, action: #selector(selectStrategy(_:)), keyEquivalent: "")
             item.target = self
@@ -164,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let ipsetRoot = NSMenuItem(title: "Переключить IPSet", action: nil, keyEquivalent: "")
         let ipsetMenu = NSMenu()
+        ipsetMenu.autoenablesItems = false
         for mode in ["none", "loaded", "any"] {
             let item = NSMenuItem(title: mode, action: #selector(selectIPSet(_:)), keyEquivalent: "")
             item.target = self
@@ -181,8 +178,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let openLists = NSMenuItem(title: "Открыть списки", action: #selector(openLists), keyEquivalent: "")
         openLists.target = self
         menu.addItem(openLists)
+        for (label, action) in [("Импорт списка из файла…", #selector(importList)), ("Совместимость с Windows…", #selector(showCatalog)), ("Проверить сборку", #selector(inspectBuild)), ("Удалить службу…", #selector(uninstallService))] {
+            let item = NSMenuItem(title: label,action:action,keyEquivalent:"")
+            item.target = self; menu.addItem(item)
+        }
         menu.addItem(.separator())
-        versionItem = NSMenuItem(title: versionTitle, action: #selector(installUpdate), keyEquivalent: "")
+        versionItem = NSMenuItem(title: versionTitle, action: nil, keyEquivalent: "")
         versionItem.target = self
         menu.addItem(versionItem)
         menu.addItem(.separator())
@@ -193,10 +194,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshMenu() {
         guard statusItem != nil else { return }
-        let running = isRunning()
-        startStopItem.title = running ? "Остановить" : "Запустить"
-        statusItem.button?.image = statusIcon(running: running)
-        statusItem.button?.toolTip = running ? "ZapretMac запущен" : "ZapretMac остановлен"
+        let state = serviceState()
+        let running = state.loaded
+        startStopItem.title = running ? (state.interfaceReady ? "Остановить" : "Остановить (не готово)") : "Запустить"
+        statusItem.button?.image = statusIcon(running: state.interfaceReady)
+        statusItem.button?.toolTip = running ? (state.interfaceReady ? "Служба и интерфейс ZapretPort активны; доступность сети отдельно не проверена" : "Служба загружена, но интерфейс ZapretPort не готов") : "Служба ZapretPort остановлена"
         let selectedStrategy = readState(from: dataRoot.appendingPathComponent("selected-strategy"))
         for item in strategyItems {
             item.state = item.representedObject as? String == selectedStrategy ? .on : .off
@@ -219,14 +221,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             testItem.title = "Тест стратегий"
         }
         testItem.isEnabled = testing ? !cancellingTest : !busy
-        if updating {
-            versionItem.title = "Установка обновления.."
-        } else if let release = availableRelease {
-            versionItem.title = "Версия \(currentVersion) — обновить до \(displayVersion(release.tagName))"
-        } else {
-            versionItem.title = versionTitle
-        }
-        versionItem.isEnabled = availableRelease != nil && !busy && !testing && !updating
+        versionItem.title = versionTitle
+        versionItem.isEnabled = false
     }
 
     private func statusIcon(running: Bool) -> NSImage {
@@ -255,20 +251,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    private func isRunning() -> Bool {
+    private func serviceState() -> (loaded: Bool, interfaceReady: Bool) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-x", "utunws"]
-        process.standardOutput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "system/local.yokich.zapretport"]
+        process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            let output = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
             process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
+            let loaded = process.terminationStatus == 0
+            let active = output.split(whereSeparator: \.isNewline).first(where: {
+                $0.trimmingCharacters(in:.whitespaces).hasPrefix("state = ")
+            })?.trimmingCharacters(in:.whitespaces) == "state = running"
+            return (loaded, loaded && active && if_nametoindex("utun50") != 0)
+        } catch { return (false,false) }
     }
+    private func isRunning() -> Bool { serviceState().loaded }
 
     private func readState(from url: URL) -> String {
         guard let value = try? String(contentsOf: url, encoding: .utf8) else { return "" }
@@ -280,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleService() {
+        guard !busy && !testing else { return }
         if isRunning() {
             runPrivileged(script: "stop.sh", arguments: [])
         } else {
@@ -288,31 +290,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func selectStrategy(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        do {
-            try writeState(id, to: dataRoot.appendingPathComponent("selected-strategy"))
-            refreshMenu()
-            applyIfRunning()
-        } catch {
-            showError(error.localizedDescription)
-        }
+        guard !busy && !testing, let id = sender.representedObject as? String else { return }
+        applySetting(id, file:"selected-strategy")
     }
-
     @objc private func selectIPSet(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String else { return }
+        guard !busy && !testing, let mode = sender.representedObject as? String else { return }
+        applySetting(mode, file:"ipset-mode")
+    }
+    private func applySetting(_ value: String, file: String) {
+        let url = dataRoot.appendingPathComponent(file)
+        let previous = readState(from:url)
         do {
-            try writeState(mode, to: dataRoot.appendingPathComponent("ipset-mode"))
+            try writeState(value,to:url)
             refreshMenu()
-            applyIfRunning()
-        } catch {
-            showError(error.localizedDescription)
-        }
+            if isRunning() {
+                runPrivileged(script:"restart.sh",arguments:[]) { [weak self] failure in
+                    guard let self, failure != nil else { return }
+                    // Restore the configuration (and do not silently claim the running service
+                    // has recovered; the restart script verifies and stops on failure).
+                    do { try self.writeState(previous,to:url); self.refreshMenu() }
+                    catch { self.showError("Не удалось восстановить настройку: "+error.localizedDescription) }
+                }
+            }
+        } catch { showError(error.localizedDescription) }
     }
 
-    private func applyIfRunning() {
-        if isRunning() {
-            runPrivileged(script: "restart.sh", arguments: [])
-        }
+    @objc private func uninstallService() {
+        guard !busy && !testing else { return }
+        let a = NSAlert(); a.alertStyle = .warning; a.messageText="Удалить службу ZapretPort?"
+        a.informativeText = "Служба остановится; её системные файлы и журналы будут удалены. Приложение и твои списки останутся."
+        a.addButton(withTitle:"Отмена"); a.addButton(withTitle:"Удалить")
+        if a.runModal() == .alertSecondButtonReturn { runPrivileged(script:"uninstall.sh", arguments:[]) }
+    }
+    @objc private func inspectBuild() {
+        do { showInformation(try PortCore.inspect(payloadURL)) } catch { showError(error.localizedDescription) }
+    }
+    @objc private func importList() {
+        guard !busy && !testing else { return }
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = false; panel.canChooseDirectories = false
+        panel.message = "Выбери текстовый список доменов или IP/CIDR. Другие файлы не изменятся."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let alert = NSAlert(); alert.messageText = "Какой список заменить?"
+        let choice = NSPopUpButton(frame:NSRect(x:0,y:0,width:270,height:26))
+        choice.addItems(withTitles:PortCore.lists)
+        if PortCore.lists.contains(url.lastPathComponent) { choice.selectItem(withTitle:url.lastPathComponent) }
+        alert.accessoryView=choice; alert.informativeText = "Проверка пройдёт до записи. Для активной службы изменения вступят в силу после перезапуска."
+        alert.addButton(withTitle:"Отмена"); alert.addButton(withTitle:"Заменить")
+        guard alert.runModal() == .alertSecondButtonReturn, let name = choice.titleOfSelectedItem else { return }
+        do {
+            let text = try PortCore.normalizeList(url,name:name)
+            let target = dataRoot.appendingPathComponent("lists").appendingPathComponent(name)
+            if let old = try? Data(contentsOf:target) { try old.write(to:target.appendingPathExtension("previous"), options:.atomic) }
+            try text.write(to:target,atomically:true,encoding:.utf8)
+            showInformation("Сохранён "+name+": "+String(text.split(separator:"\n").count)+" записей.")
+        } catch { showError(error.localizedDescription) }
+    }
+    @objc private func showCatalog() {
+        let u = payloadURL.appendingPathComponent("windows-audit.json")
+        do {
+            let rows = try JSONDecoder().decode([WindowsRecord].self,from:Data(contentsOf:u))
+            let missing = rows.filter { $0.nativePreset == nil }.map { $0.name }.joined(separator:", ")
+            showInformation("Нативных профилей: "+String(strategies.count)+". BAT в Windows: "+String(rows.count)+".\nБез одноимённого Mac-профиля: "+missing+".\n\n"+PortCore.limitations)
+        } catch { showError(error.localizedDescription) }
     }
 
     @objc private func openLists() {
@@ -325,163 +364,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var versionTitle: String {
         "Версия \(currentVersion)"
-    }
-
-    private func displayVersion(_ version: String) -> String {
-        version.first == "v" || version.first == "V" ? String(version.dropFirst()) : version
-    }
-
-    private func bundledVersion(_ releaseVersion: String) -> String {
-        displayVersion(releaseVersion).split(separator: "-", maxSplits: 1).first.map(String.init) ?? displayVersion(releaseVersion)
-    }
-
-    private func checkForUpdate() {
-        if checkingForUpdate || updating { return }
-        checkingForUpdate = true
-        let url = URL(string: releaseURL.absoluteString + "?t=\(Int(Date().timeIntervalSince1970 * 1000))&per_page=1")!
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("zapret-mac", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-            guard let self else { return }
-            var release: GitHubRelease?
-            var completed = false
-            if let response = response as? HTTPURLResponse,
-               response.statusCode == 200,
-               let data,
-               let decoded = try? JSONDecoder().decode([GitHubRelease].self, from: data),
-               let latest = decoded.first {
-                completed = true
-                if latest.assets.contains(where: { $0.name == self.releaseAssetName }),
-                   self.isNewer(latest.tagName, than: self.currentVersion) {
-                    release = latest
-                }
-            }
-            DispatchQueue.main.async {
-                self.checkingForUpdate = false
-                if completed {
-                    self.availableRelease = release
-                }
-                self.refreshMenu()
-            }
-        }.resume()
-    }
-
-    private func isNewer(_ candidate: String, than installed: String) -> Bool {
-        bundledVersion(candidate).compare(displayVersion(installed), options: [.numeric, .caseInsensitive]) == .orderedDescending
-    }
-
-    @objc private func installUpdate() {
-        guard let release = availableRelease,
-              let asset = release.assets.first(where: { $0.name == releaseAssetName }),
-              !updating else { return }
-        let target = Bundle.main.bundleURL.standardizedFileURL
-        guard target.pathExtension == "app",
-              !target.path.contains("/AppTranslocation/") else {
-            showError("Переместите ZapretMac.app из защищённой папки (например, в папку Applications) и запустите снова")
-            return
-        }
-        updating = true
-        refreshMenu()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let source = self.fileManager.temporaryDirectory.appendingPathComponent("ZapretMac-\(UUID().uuidString).zip")
-            do {
-                let arguments = ["-fL", "--connect-timeout", "5", "-A", "zapret-mac", "-o", source.path, asset.downloadURL.absoluteString]
-                do {
-                    try self.runProcess("/usr/bin/curl", arguments: ["--resolve", "release-assets.githubusercontent.com:443:185.199.109.133", "--max-time", "30"] + arguments)
-                } catch {
-                    try? self.fileManager.removeItem(at: source)
-                    try self.runProcess("/usr/bin/curl", arguments: ["--max-time", "120"] + arguments)
-                }
-                try self.prepareAndLaunchUpdate(source: source, release: release, asset: asset, target: target)
-                DispatchQueue.main.async {
-                    NSApp.terminate(nil)
-                }
-            } catch {
-                try? self.fileManager.removeItem(at: source)
-                DispatchQueue.main.async {
-                    self.updating = false
-                    self.refreshMenu()
-                    self.showError(error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func prepareAndLaunchUpdate(source: URL, release: GitHubRelease, asset: GitHubReleaseAsset, target: URL) throws {
-        let workRoot = fileManager.temporaryDirectory.appendingPathComponent("ZapretMac-Update-\(UUID().uuidString)", isDirectory: true)
-        let archive = workRoot.appendingPathComponent(releaseAssetName)
-        let extracted = workRoot.appendingPathComponent("extracted", isDirectory: true)
-        do {
-            try fileManager.createDirectory(at: extracted, withIntermediateDirectories: true)
-            try fileManager.moveItem(at: source, to: archive)
-            try verifyDigest(of: archive, expected: asset.digest)
-            try runProcess("/usr/bin/ditto", arguments: ["-x", "-k", archive.path, extracted.path])
-            let app = extracted.appendingPathComponent("ZapretMac.app", isDirectory: true)
-            try verifyUpdate(app, version: release.tagName)
-            let updater = payloadURL.appendingPathComponent("update-app.sh")
-            let updaterCopy = workRoot.appendingPathComponent("update-app.sh")
-            try fileManager.copyItem(at: updater, to: updaterCopy)
-            let log = dataRoot.appendingPathComponent("update.log")
-            let command = ([
-                "/usr/bin/nohup", "/bin/sh", updaterCopy.path, app.path, target.path,
-                String(ProcessInfo.processInfo.processIdentifier), workRoot.path,
-                isRunning() ? "1" : "0", dataRoot.path, String(getuid()), String(getgid())
-            ].map(shellQuote).joined(separator: " ")) + " >\(shellQuote(log.path)) 2>&1 </dev/null &"
-            let result = try executePrivileged(command: command)
-            guard result.status == 0 else {
-                throw NSError(domain: "ZapretMac.Update", code: 2, userInfo: [NSLocalizedDescriptionKey: result.output.isEmpty ? "Не удалось запустить установку обновления" : result.output])
-            }
-        } catch {
-            try? fileManager.removeItem(at: workRoot)
-            throw error
-        }
-    }
-
-    private func verifyDigest(of archive: URL, expected: String?) throws {
-        guard let expected, expected.hasPrefix("sha256:") else { return }
-        let data = try Data(contentsOf: archive, options: .mappedIfSafe)
-        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard actual.caseInsensitiveCompare(String(expected.dropFirst(7))) == .orderedSame else {
-            throw NSError(domain: "ZapretMac.Update", code: 3, userInfo: [NSLocalizedDescriptionKey: "Контрольная сумма обновления не совпала"])
-        }
-    }
-
-    private func verifyUpdate(_ app: URL, version: String) throws {
-        guard fileManager.fileExists(atPath: app.path),
-              let bundle = Bundle(url: app),
-              bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
-              let bundledVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-              displayVersion(bundledVersion) == self.bundledVersion(version) else {
-            throw NSError(domain: "ZapretMac.Update", code: 4, userInfo: [NSLocalizedDescriptionKey: "Архив релиза содержит неподходящую версию приложения"])
-        }
-        try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
-        let executable = app.appendingPathComponent("Contents/MacOS/ZapretMac")
-        try runProcess("/usr/bin/lipo", arguments: [executable.path, "-verify_arch", "x86_64", "arm64"])
-    }
-
-    private func runProcess(_ path: String, arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let message = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw NSError(domain: "ZapretMac.Update", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message?.isEmpty == false ? message! : "Проверка обновления не пройдена"])
-        }
-    }
-
-    private func showPendingUpdateError() {
-        let file = dataRoot.appendingPathComponent("update-error")
-        guard let message = try? String(contentsOf: file, encoding: .utf8), !message.isEmpty else { return }
-        try? fileManager.removeItem(at: file)
-        showError(message)
     }
 
     @objc private func testStrategies() {
@@ -549,21 +431,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             var failure: String?
-            let stagingRoot = self.fileManager.temporaryDirectory.appendingPathComponent("ZapretMac-\(UUID().uuidString)", isDirectory: true)
-            let stagedPayload = stagingRoot.appendingPathComponent("Payload", isDirectory: true)
             do {
-                try self.fileManager.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
-                try self.fileManager.copyItem(at: payload, to: stagedPayload)
-                var commandArguments = [stagedPayload.path]
-                if script == "install.sh" || script == "test-strategies.sh" {
-                    commandArguments = [stagedPayload.path] + dataArguments
-                } else {
-                    commandArguments = dataArguments
+                guard ["install.sh", "stop.sh", "restart.sh", "test-strategies.sh", "uninstall.sh"].contains(script) else { throw PortIssue("Неизвестная служебная операция") }
+                // Root never executes a script from the user's writable bundle or temp tree.
+                // Copy only allowlisted files first; hash the private copies before executing.
+                let quote = self.shellQuote
+                var lines = ["set -eu", "umask 077", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                    "work=$(/usr/bin/mktemp -d /private/var/tmp/zapretport.XXXXXXXX)",
+                    "trap '/bin/rm -rf \"$work\"' EXIT", "cd \"$work\""]
+                let owner = getuid()
+                guard owner >= 500 else { throw PortIssue("Приложение должно работать от обычного пользователя") }
+                for (relative, digest, size) in TrustedPayload.files {
+                    let source = payload.appendingPathComponent(relative)
+                    let dest = "./" + relative
+                    lines.append("/bin/mkdir -p "+quote((dest as NSString).deletingLastPathComponent))
+                    // Source belongs to the interactive user. Never open it as root.
+                    // Copy bounded bytes as the owner; validate exact length/hash in private stage.
+                    let reader = "set -eu; [ -f \"$1\" ] && [ ! -L \"$1\" ] || exit 1; /usr/bin/head -c \"$2\" \"$1\""
+                    lines.append("(cd / && /usr/bin/sudo -n -u "+quote("#"+String(owner))+" -H /bin/sh -c "+quote(reader)+" sh "+quote(source.path)+" "+String(size+1)+") > "+quote(dest))
+                    lines.append("test \"$(/usr/bin/stat -f %z "+quote(dest)+")\" = "+String(size)+" || { echo 'Размер ресурса изменился'; exit 1; }")
+                    lines.append("hash=$(/usr/bin/shasum -a 256 < "+quote(dest)+")")
+                    lines.append("test \"${hash%% *}\" = "+quote(digest)+" || { echo 'Содержимое приложения изменилось'; exit 1; }")
+                    lines.append("/bin/chmod "+((relative.hasSuffix(".sh") || relative == "bin/zport-engine") ? "755 " : "644 ")+quote(dest))
                 }
-                let command = (["/bin/sh", stagedPayload.appendingPathComponent(script).path] + commandArguments)
-                    .map(self.shellQuote)
-                    .joined(separator: " ")
-                let result = try self.executePrivileged(command: command + " 2>&1")
+                let needsPayload = script == "install.sh" || script == "test-strategies.sh"
+                lines.append((["/bin/sh", quote("./"+script)] + (needsPayload ? ["\"$work\""] : []) + dataArguments.map(quote)).joined(separator:" "))
+                let result = try self.executePrivileged(command:"(\n"+lines.joined(separator:"\n")+"\n) 2>&1")
                 if result.status != 0 {
                     failure = result.output.isEmpty ? "Операция не выполнена" : result.output
                     let diagnostics = self.serviceDiagnostics()
@@ -574,7 +467,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 failure = error.localizedDescription
             }
-            try? self.fileManager.removeItem(at: stagingRoot)
             DispatchQueue.main.async {
                 self.busy = false
                 self.refreshMenu()
@@ -639,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func serviceDiagnostics() -> String {
-        let root = URL(fileURLWithPath: "/Library/Application Support/ZapretMac", isDirectory: true)
+        let root = URL(fileURLWithPath: "/Library/Application Support/ZapretPort", isDirectory: true)
         for name in ["engine.log", "zapret.log"] {
             let url = root.appendingPathComponent(name)
             if let text = try? String(contentsOf: url, encoding: .utf8) {
@@ -655,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.alertStyle = .critical
-            alert.messageText = "ZapretMac"
+            alert.messageText = "ZapretPort"
             alert.informativeText = message
             alert.runModal()
         }
@@ -666,7 +558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.messageText = "ZapretMac"
+            alert.messageText = "ZapretPort"
             alert.informativeText = message
             alert.runModal()
         }

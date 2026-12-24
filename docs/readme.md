@@ -1,3 +1,5 @@
+> Архив оригинального README Flowseal. Описывает ZapretMac до изменений данного форка, не является актуальной инструкцией ZapretPort. [Новая документация](../README.md).
+
 ### Оригинал -  [zapret](https://github.com/bol-van/zapret)
 ---
 

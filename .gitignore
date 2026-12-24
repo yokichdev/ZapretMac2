@@ -4,3 +4,15 @@
 /nfq/utunws
 /nfq/utunwsa
 /nfq/utunwsx
+
+# Local runtime/test artifacts and credentials
+*.log
+*.zip
+*.dmg
+*.app/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+__pycache__/

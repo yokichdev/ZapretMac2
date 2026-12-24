@@ -1,0 +1,21 @@
+name: Build and verify ZapretPort
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: make build
+      - run: python3 tests/offline.py build/macos/ZapretPort.app
+      - run: python3 tests/native_configs.py build/macos/ZapretPort.app
+      - run: python3 tests/proxy.py build/macos/ZapretPort.app
+      - run: python3 tests/integrity.py build/macos/ZapretPort.app
+      - run: python3 tests/mock_lifecycle.py build/macos/ZapretPort.app
+      - run: clang -Wall -Wextra -Werror -fsanitize=address,undefined nfq/port_ingress.c tests/ingress.c -o build/ingress-test && ./build/ingress-test
+      - run: clang -O1 -Wall -Wextra -Werror -fsanitize=address,undefined nfq/port_ingress.c tests/fuzz_ingress.c -o build/ingress-fuzz && ./build/ingress-fuzz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZapretPort-macOS-universal
+          path: dist/ZapretPort-macOS-universal.zip

@@ -5,57 +5,59 @@ SOURCE=$1
 DATA_ROOT=$2
 TEST_UID=$3
 TEST_GID=$4
-BASE='/Library/Application Support/ZapretMac'
-REPORT="$DATA_ROOT/strategy-test.txt"
-PROGRESS="$DATA_ROOT/strategy-test-progress"
+BASE='/Library/Application Support/ZapretPort'
+case "$DATA_ROOT" in /Users/*/'Library/Application Support/ZapretPort') ;; *) exit 1 ;; esac
+USERNAME=${DATA_ROOT#/Users/}; USERNAME=${USERNAME%%/*}
+case "$USERNAME" in ''|*[!A-Za-z0-9._-]*|.|..|-*) exit 1 ;; esac
+[ "$DATA_ROOT" = "/Users/$USERNAME/Library/Application Support/ZapretPort" ] || exit 1
+[ "$(/usr/bin/id -u "$USERNAME")" = "$TEST_UID" ] && [ "$TEST_UID" -ge 500 ] && [ "$(/usr/bin/id -g "$USERNAME")" = "$TEST_GID" ] || exit 1
+# A diagnostic must not create/replace an installation. Install once from the UI first.
+[ -x "$BASE/run.sh" ] && [ -x "$BASE/health.sh" ] && [ -f "/Library/LaunchDaemons/local.yokich.zapretport.plist" ] || { echo "Сначала один раз запусти сервис из приложения." >&2; exit 1; }
+SOURCE=$BASE
 CANCEL="$DATA_ROOT/strategy-test-cancel"
-TMP=$(/usr/bin/mktemp -d /tmp/zapret-strategy-test.XXXXXX)
-ORIGINAL_STRATEGY=$(/usr/bin/tr -d '[:space:]' <"$DATA_ROOT/selected-strategy" 2>/dev/null || true)
-ORIGINAL_IPSET=$(/usr/bin/tr -d '[:space:]' <"$DATA_ROOT/ipset-mode" 2>/dev/null || true)
+TMP=$(/usr/bin/mktemp -d /tmp/zapretport-test.XXXXXX) || exit 1
+REPORT="$TMP/report"
+run_user() { /usr/bin/sudo -n -u "#$TEST_UID" -H "$@"; }
+# Publish as the user, replacing the name atomically, never opening a user file as root.
+user_write() {
+    run_user /bin/sh -c '
+        set -eu
+        root=$1; name=$2
+        [ ! -L "$root" ] && [ -d "$root" ] && [ ! -d "$root/$name" ] || exit 1
+        tmp=$(/usr/bin/mktemp "$root/.zport-test.XXXXXX")
+        trap "/bin/rm -f -- \"\$tmp\"" EXIT
+        /bin/cat > "$tmp"
+        /bin/mv -f "$tmp" "$root/$name"
+    ' sh "$DATA_ROOT" "$1"
+}
+read_state() {
+    run_user /bin/sh -c '[ -f "$1" ] && [ ! -L "$1" ] && /usr/bin/head -c 128 "$1"' sh "$DATA_ROOT/$1"
+}
+ORIGINAL_STRATEGY=$(read_state selected-strategy) || { /bin/rm -rf "$TMP"; exit 1; }
+ORIGINAL_IPSET=$(read_state ipset-mode) || { /bin/rm -rf "$TMP"; exit 1; }
 ORIGINAL_RUNNING=0
-INSTALLED=0
 CANCELLED=0
-
-case "$DATA_ROOT" in
-    /Users/*/'Library/Application Support/ZapretMac') ;;
-    *) exit 1 ;;
-esac
-case "$TEST_UID:$TEST_GID" in
-    *[!0-9:]*|:|*:|:*) exit 1 ;;
-esac
-
-if /usr/bin/pgrep -x utunws >/dev/null 2>&1; then ORIGINAL_RUNNING=1; fi
-
+if /bin/launchctl print system/local.yokich.zapretport >/dev/null 2>&1; then ORIGINAL_RUNNING=1; fi
+set_progress() { printf '%s\n' "$1" | user_write strategy-test-progress; }
 restore() {
+    rc=$?
     trap - EXIT INT TERM HUP
-    set_progress 'Восстановление настроек'
-    printf '%s\n' "$ORIGINAL_STRATEGY" >"$DATA_ROOT/selected-strategy"
-    printf '%s\n' "$ORIGINAL_IPSET" >"$DATA_ROOT/ipset-mode"
-    if [ "$ORIGINAL_RUNNING" -eq 1 ]; then
-        if [ "$INSTALLED" -eq 1 ]; then
-            "$BASE/restart.sh" >/dev/null 2>&1 || true
-        else
-            "$SOURCE/install.sh" "$SOURCE" "$DATA_ROOT" >/dev/null 2>&1 || true
-        fi
+    settings_ok=1
+    set_progress 'Восстановление настроек' || :
+    printf '%s\n' "$ORIGINAL_STRATEGY" | user_write selected-strategy &&
+    printf '%s\n' "$ORIGINAL_IPSET" | user_write ipset-mode || { settings_ok=0; rc=1; }
+    if [ "$ORIGINAL_RUNNING" -eq 1 ] && [ "$settings_ok" -eq 1 ]; then
+        "$BASE/restart.sh" >/dev/null 2>&1 || rc=1
     else
-        "$SOURCE/stop.sh" >/dev/null 2>&1 || true
+        "$BASE/stop.sh" >/dev/null 2>&1 || rc=1
     fi
-    /usr/sbin/chown "$TEST_UID:$TEST_GID" "$REPORT" 2>/dev/null || true
-    /bin/chmod 644 "$REPORT" 2>/dev/null || true
-    /bin/rm -f "$PROGRESS" "$CANCEL"
+    if [ -f "$REPORT" ]; then user_write strategy-test.txt < "$REPORT" || rc=1; fi
+    run_user /bin/rm -f "$DATA_ROOT/strategy-test-progress" "$CANCEL"
     /bin/rm -rf "$TMP"
+    exit "$rc"
 }
-
-trap restore EXIT INT TERM HUP
-
-run_user() {
-    /usr/bin/sudo -u "#$TEST_UID" -H "$@"
-}
-
-set_progress() {
-    printf '%s\n' "$1" >"$PROGRESS"
-    /usr/sbin/chown "$TEST_UID:$TEST_GID" "$PROGRESS" 2>/dev/null || true
-}
+trap restore EXIT
+trap 'exit 1' INT TERM HUP
 
 cancel_requested() {
     [ -e "$CANCEL" ]
@@ -75,7 +77,7 @@ probe_direct() {
     CODE=${2:-000}
     TOTAL=${3:-0}
     RANK=2
-    if [ "$STATUS" -eq 0 ] && [ "$CODE" != 000 ]; then
+    if [ "$STATUS" -eq 0 ] && printf '%s\n' "$CODE" | /usr/bin/grep -Eq '^[23][0-9][0-9]$'; then
         RANK=0
     elif /usr/bin/awk -v value="$CONNECT" 'BEGIN { exit !(value > 0) }'; then
         RANK=1
@@ -136,7 +138,7 @@ curl_test() {
     IFS=$OLD_IFS
     CODE=${1:-000}
     TIME=${2:-0}
-    if [ "$STATUS" -eq 0 ] && [ "$CODE" != 000 ]; then
+    if [ "$STATUS" -eq 0 ] && printf '%s\n' "$CODE" | /usr/bin/grep -Eq '^[23][0-9][0-9]$'; then
         printf 'OK\t%s\t%s\n' "$CODE" "$TIME" >"$OUT"
     else
         printf 'FAIL\t%s\t%s\t%s\n' "$CODE" "$TIME" "$STATUS" >"$OUT"
@@ -153,33 +155,13 @@ ping_test() {
     fi
 }
 
-wait_for_engine() {
-    OLD_PID=$1
-    I=0
-    while [ "$I" -lt 80 ]; do
-        if cancel_requested; then return 2; fi
-        NEW_PID=$(/usr/bin/pgrep -x utunws 2>/dev/null | /usr/bin/head -1)
-        if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && /sbin/ifconfig utun50 >/dev/null 2>&1 && /sbin/pfctl -a com.apple/zapret-macos -sr 2>/dev/null | /usr/bin/grep -q route-to; then
-            return 0
-        fi
-        I=$((I + 1))
-        sleep 0.1
-    done
-    return 1
-}
-
 start_strategy() {
     STRATEGY=$1
-    OLD_PID=$(/usr/bin/pgrep -x utunws 2>/dev/null | /usr/bin/head -1)
-    printf '%s\n' "$STRATEGY" >"$DATA_ROOT/selected-strategy"
-    printf 'any\n' >"$DATA_ROOT/ipset-mode"
-    if [ "$INSTALLED" -eq 0 ]; then
-        if ! "$SOURCE/install.sh" "$SOURCE" "$DATA_ROOT" >"$TMP/install.log" 2>&1; then return 1; fi
-        INSTALLED=1
-    else
-        if ! "$BASE/restart.sh" >"$TMP/restart.log" 2>&1; then return 1; fi
-    fi
-    wait_for_engine "$OLD_PID"
+    printf '%s\n' "$STRATEGY" | user_write selected-strategy || return 1
+    printf 'any\n' | user_write ipset-mode || return 1
+    "$BASE/restart.sh" >"$TMP/restart.log" 2>&1 || return 1
+    if cancel_requested; then return 2; fi
+    "$BASE/health.sh" >/dev/null
 }
 
 TARGETS='discord.com
@@ -194,7 +176,7 @@ www.gstatic.com'
 
 : >"$REPORT"
 set_progress 'Подготовка'
-"$SOURCE/stop.sh" >/dev/null 2>&1 || true
+"$SOURCE/stop.sh" >/dev/null 2>&1 || { printf 'Ошибка остановки службы\n' >>"$REPORT"; exit 1; }
 INDEX=0
 while IFS= read -r HOST; do
     INDEX=$((INDEX + 1))
@@ -209,22 +191,13 @@ if cancel_requested; then
 fi
 
 TLS13=0
-INDEX=0
-printf '%s\n' "$TARGETS" | while IFS= read -r HOST; do
-    INDEX=$((INDEX + 1))
-    if [ -s "$TMP/selected-$INDEX" ]; then
-        IP=$(/usr/bin/awk -F "$(printf '\t')" '{print $3}' "$TMP/selected-$INDEX")
-        run_user /usr/bin/curl --noproxy '*' --resolve "$HOST:443:$IP" --connect-timeout 2 --max-time 3 --tlsv1.3 --tls-max 1.3 --http1.1 -sS -o /dev/null "https://$HOST/" >/dev/null 2>&1
-        STATUS=$?
-        if [ "$STATUS" -ne 4 ]; then printf '1\n' >"$TMP/tls13"; fi
-        break
-    fi
-done
-if [ -s "$TMP/tls13" ]; then TLS13=1; fi
+# Detect option availability without requiring an unmodified connection to succeed.
+if run_user /usr/bin/curl --tlsv1.3 --tls-max 1.3 --version >/dev/null 2>&1; then TLS13=1; fi
 
 {
     /bin/date '+%Y-%m-%d %H:%M:%S %z'
     if [ "$TLS13" -eq 1 ]; then printf 'TLS1.3: yes\n'; else printf 'TLS1.3: no\n'; fi
+    printf 'Оценка: HTTP 2xx/3xx; 4xx/5xx не считаются успехом. Ping справочный.\n'
     printf '\nIP:\n'
 } >>"$REPORT"
 
@@ -253,7 +226,7 @@ BEST_TLS=-1
 BEST_NAMES=''
 STRATEGY_NUMBER=0
 STRATEGY_TOTAL=$(/usr/bin/wc -l <"$SOURCE/strategies.tsv" | /usr/bin/tr -d ' ')
-MAX_TOTAL=$((AVAILABLE_COUNT * (3 + TLS13)))
+MAX_TOTAL=$((AVAILABLE_COUNT * (2 + TLS13)))
 printf '\n%-34s %7s %7s %7s %7s %7s\n' 'Strategy' 'Score' 'Ping' 'HTTP' 'TLS1.2' 'TLS1.3' >>"$REPORT"
 TAB=$(printf '\t')
 if [ "$AVAILABLE_COUNT" -eq 0 ]; then
@@ -303,8 +276,8 @@ EOF
         TLS12_RESULT=$(/usr/bin/awk -F "$TAB" '{print $1}' "$RESULT_DIR/$INDEX-tls12")
         TLS13_RESULT='N/A'
         if [ "$TLS13" -eq 1 ]; then TLS13_RESULT=$(/usr/bin/awk -F "$TAB" '{print $1}' "$RESULT_DIR/$INDEX-tls13"); fi
-        TOTAL=$((TOTAL + 3 + TLS13))
-        if [ "$PING" = OK ]; then SCORE=$((SCORE + 1)); PING_OK=$((PING_OK + 1)); fi
+        TOTAL=$((TOTAL + 2 + TLS13))
+        if [ "$PING" = OK ]; then PING_OK=$((PING_OK + 1)); fi
         if [ "$HTTP" = OK ]; then SCORE=$((SCORE + 1)); HTTP_OK=$((HTTP_OK + 1)); fi
         if [ "$TLS12_RESULT" = OK ]; then SCORE=$((SCORE + 1)); TLS_SCORE=$((TLS_SCORE + 1)); TLS12_OK=$((TLS12_OK + 1)); fi
         if [ "$TLS13_RESULT" = OK ]; then SCORE=$((SCORE + 1)); TLS_SCORE=$((TLS_SCORE + 1)); TLS13_OK=$((TLS13_OK + 1)); fi

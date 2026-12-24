@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>io.github.flowseal.zapretmac</string>
+    <string>local.yokich.zapretport</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Library/Application Support/ZapretMac/run.sh</string>
+        <string>/Library/Application Support/ZapretPort/run.sh</string>
         <string>@DATA_ROOT@</string>
     </array>
     <key>RunAtLoad</key>
@@ -19,8 +19,8 @@
     <key>ThrottleInterval</key>
     <integer>2</integer>
     <key>StandardOutPath</key>
-    <string>/Library/Application Support/ZapretMac/zapret.log</string>
+    <string>/Library/Application Support/ZapretPort/zapret.log</string>
     <key>StandardErrorPath</key>
-    <string>/Library/Application Support/ZapretMac/zapret.log</string>
+    <string>/Library/Application Support/ZapretPort/zapret.log</string>
 </dict>
 </plist>

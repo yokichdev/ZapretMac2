@@ -13,6 +13,7 @@
 #include "pools.h"
 #ifdef __APPLE__
 #include "macos_utun.h"
+#include "port_ingress.h"
 #endif
 
 #include <stdio.h>
@@ -385,7 +386,7 @@ err:
 
 static int utun_main(void)
 {
-	uint8_t frame[65540] __attribute__((aligned));
+	uint8_t frame[ZPORT_FRAME_CAP] __attribute__((aligned));
 	char ifname[64] = {0};
 	const char *physical_iface = getenv("ZAPRET_IFACE");
 	unsigned int id = 0;
@@ -443,20 +444,17 @@ static int utun_main(void)
 	pre_desync();
 	for (;;)
 	{
-		ssize_t rd = read(fd, frame, sizeof(frame));
-		if (rd < 0)
-		{
-			if (errno == EINTR) continue;
-			DLOG_PERROR("read utun");
+		struct zport_packet input;
+		int status=zport_frame_read(fd, frame, sizeof(frame), &input);
+		if (status==ZPORT_IGNORED) continue;
+		if (status!=ZPORT_PACKET) {
+			if (status==ZPORT_ERROR) DLOG_PERROR("read utun");
 			close(fd);
 			return 1;
 		}
-		if (rd <= 4) continue;
-
-		uint8_t *packet = frame + 4;
-		size_t len = (size_t)rd - 4;
-		uint8_t version = packet[0] >> 4;
-		if (version != 4 && version != 6) continue;
+		uint8_t *packet=input.bytes;
+		size_t len=input.length;
+		unsigned version=input.version;
 
 		ReloadCheck();
 		uint32_t mark = 0;
